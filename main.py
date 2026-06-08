@@ -20,10 +20,19 @@ Example:
   speed = 200  # pixels per second
   # BAD  (frame-rate dependent):  x += speed
   # GOOD (frame-rate independent): x += speed * dt
+
+Step 2 additions
+----------------
+  - Player class (player.py) — WASD movement, Vector2, normalization, dt
 """
 
 import sys          # Used to exit cleanly via sys.exit()
 import pygame       # The core library driving our 2D game
+
+# Import our Player entity from its own module.
+# Keeping each entity in a separate file prevents main.py from growing into
+# an unmanageable monolith as the game expands.
+from player import Player
 
 
 # ---------------------------------------------------------------------------
@@ -74,12 +83,16 @@ clock = pygame.time.Clock()
 
 
 # ---------------------------------------------------------------------------
-# Game State Placeholder
+# Game State
 # ---------------------------------------------------------------------------
-# In later steps this section will hold player position, enemy lists, score,
-# etc. For now we keep it minimal so the loop structure stays clear.
 # `running` is the single flag that controls the main loop lifecycle.
 running = True
+
+# --- Instantiate the Player ---
+# We spawn the player at the centre of the screen.
+# SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 maps directly to pixel coordinates.
+# The Player stores this as a Vector2 internally for sub-pixel precision.
+player = Player(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
 
 
 # ---------------------------------------------------------------------------
@@ -136,17 +149,16 @@ while running:
     # -----------------------------------------------------------------------
     # PHASE 2 – State Update
     # -----------------------------------------------------------------------
-    # This is where all game logic will live: moving entities, detecting
-    # collisions, ticking timers, spawning enemies, etc.
+    # Pass dt into every entity that moves or has time-dependent behaviour.
+    # Each entity is responsible for reading input and updating itself;
+    # main.py just orchestrates the call order.
     #
-    # Every change that involves speed or duration MUST be multiplied by `dt`
-    # to remain frame-rate independent. Example (not yet active):
-    #
-    #   player.x += player.speed * dt   # moves at `speed` pixels per second
-    #
-    # Currently there is nothing to update, but the phase is stubbed here so
-    # the architecture is clear and ready for the next development step.
-    pass  # TODO: add player update, enemy update, collision detection, etc.
+    # player.update(dt) internally:
+    #   1. Reads WASD keys via pygame.key.get_pressed()
+    #   2. Constructs a raw direction Vector2
+    #   3. Normalizes it to prevent diagonal speed boost
+    #   4. Displaces pos by (direction * speed * dt)
+    player.update(dt)
 
     # -----------------------------------------------------------------------
     # PHASE 3 – Render
@@ -158,11 +170,10 @@ while running:
     screen.fill(BG_COLOR)
 
     # --- Draw game objects here (sprites, HUD, etc.) ---
-    # Objects will be drawn on top of the freshly cleared background.
-    # Example (not yet active):
-    #   screen.blit(player.image, player.rect)
-    #
-    # Nothing to draw yet – the dark grey background is our entire scene.
+    # Objects are drawn on top of the freshly cleared background.
+    # Draw order matters: things drawn last appear on top.
+    # For now, the player is the only object in the world.
+    player.draw(screen)
 
     # pygame uses double-buffering:
     # - The surface we've been drawing on is the "back buffer" (invisible).
