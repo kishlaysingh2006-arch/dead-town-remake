@@ -10,24 +10,92 @@ This module defines the Player class, which is responsible for:
   - Calculating the facing angle toward the mouse cursor (mouse-look)
   - Drawing the player and a directional gun-barrel indicator
   - Exposing a pygame.Rect (hitbox) centred on the position vector
+  - Axis-separated AABB collision resolution with wall sliding
 
 === Core Concept: The Player Rect ===
 The Player keeps its authoritative position as a Vector2 (float) for
 sub-pixel precision. Each frame, after movement is applied, we derive a
 pygame.Rect centred on that position. This Rect serves two purposes:
 
-  1. COLLISION — the next step will test this Rect against the world's
-     static geometry using Rect.colliderect() / Rect.collidelist().
+  1. COLLISION — this Rect is tested against world geometry each frame
+     using rect.collidelist().  When a collision is found the Rect is
+     snapped to the obstacle edge, then pos is re-read from the snapped
+     Rect so the two stay in sync.
 
-  2. DRAWING — the player body is now drawn from the Rect's bounds rather
-     than raw pixel coordinates. This guarantees that what you SEE is
-     exactly what the collision system TESTS — no hidden offsets.
+  2. DRAWING — the player body is drawn from the Rect's bounds, so what
+     you SEE is exactly what the collision system TESTS.
 
-Float pos → sync → int Rect → used for collision + drawing
+Float pos → sync → int Rect → collision test+resolve → re-sync pos
                        ↑
-             This one-way sync is critical. The Rect is DERIVED from pos,
-             never the other way around. Rect stores only ints, so feeding
-             movement back from Rect → pos would accumulate rounding error.
+             This one-way sync is critical going into the collision step.
+             After resolution, the Rect becomes the authoritative position
+             briefly and we read back into pos — but only in the collision
+             resolution helper, never anywhere else.
+
+=============================================================================
+CORE CONCEPT: Axis-Separated AABB Collision (the "sliding wall" technique)
+=============================================================================
+
+THE PROBLEM: sticky corners
+---------------------------
+Imagine the player moves diagonally (right + up) and hits the top-left
+corner of a crate.  If we apply BOTH x and y displacement together and
+then test for overlap, the collision detection cannot tell which axis
+caused the penetration.  A naïve resolution (stop all movement) glues
+the player to the corner — they can't slide left or right along the wall.
+
+This is the infamous "sticky wall" or "sticky corner" bug present in
+many beginner game projects.
+
+THE FIX: separate the axes
+---------------------------
+Instead of applying (dx, dy) in one step and testing once, we split
+movement into two independent half-steps:
+
+  STEP A — X axis
+    1. Move pos.x by dx (= direction.x * speed * dt)
+    2. Sync the Rect to the new pos
+    3. Test the Rect against every obstacle
+    4. If overlap: snap the Rect edge to the obstacle edge, re-read pos.x
+       (no y correction — y didn't move yet)
+
+  STEP B — Y axis  (exactly the same procedure, but for y)
+    1. Move pos.y by dy
+    2. Sync Rect
+    3. Test
+    4. If overlap: snap, re-read pos.y
+
+Why this eliminates sticky corners:
+    After Step A, any x-axis penetration is fully resolved.  When Step B
+    runs it only ever produces a y-axis response, leaving x free.
+    The player can therefore slide along a wall in the direction that
+    didn't collide, producing smooth, professional movement.
+
+    Concrete example — player moving right+up into the top face of a crate:
+      Step A: moves right → no overlap with top face → x accepted as-is
+      Step B: moves up   → overlaps top face        → y snapped to crate.top
+      Result: player slides rightward along the top edge of the crate. ✓
+
+    Without axis separation (combined test):
+      Both x and y are considered simultaneously.  The collision system
+      sees penetration but has no way to know x is safe — it stops BOTH,
+      leaving the player glued to the corner. ✗
+
+Snap direction logic:
+    When a collision is detected on the x-axis, we need to know which
+    side the player came from to snap to the correct edge:
+
+      Moving right (+dx > 0): player's RIGHT edge entered the obstacle's
+                               LEFT edge → snap: player.right = obs.left
+
+      Moving left  (-dx < 0): player's LEFT edge entered the obstacle's
+                               RIGHT edge → snap: player.left = obs.right
+
+    Same logic applies on the y-axis with top/bottom edges.
+
+    We always re-read pos from the Rect after snapping so the float
+    source-of-truth stays consistent with the integer hitbox.
+=============================================================================
 
 === Core Concept: pygame.math.Vector2 ===
 A Vector2 is simply a pair of floating-point numbers (x, y) packaged with
@@ -202,101 +270,143 @@ class Player:
         self._sync_rect()   # set rect.topleft correctly right away
 
     # -----------------------------------------------------------------------
-    def update(self, dt: float) -> None:
+    def update(self, dt: float, obstacles: list) -> None:
         """
         Called once per frame from the main game loop.
-        Reads keyboard state, builds a direction vector, normalizes it,
-        then displaces the player's position by (direction * speed * dt).
-        Also updates the facing angle toward the current mouse position.
+
+        Movement is split into two independent axis passes so that diagonal
+        motion against a wall produces a smooth slide instead of a dead stop.
+        See the module-level docstring for the full conceptual explanation.
 
         Parameters
         ----------
         dt : float
             Seconds elapsed since the last frame (delta time).
+        obstacles : list[pygame.Rect]
+            All solid world Rects to collide against.  Passed in from
+            main.py (world.all_rects) rather than imported directly so the
+            Player stays decoupled from the World class — it only cares
+            about a list of Rects, not where they came from.
         """
 
-        # --- Step 1: Sample the keyboard state ---
-        # pygame.key.get_pressed() returns a sequence indexed by key constant.
-        # It reflects which keys are *held down right now* (not just pressed
-        # this frame), which is exactly what we need for smooth movement.
-        # Checking events (KEYDOWN) would only move one step per keypress.
+        # --- Step 1: Sample keyboard state ---
+        # get_pressed() reflects currently held keys, giving smooth movement.
         keys = pygame.key.get_pressed()
 
-        # --- Step 2: Build the raw direction vector ---
-        # We start with a zero vector and add unit axis contributions based
-        # on which keys are held.
-        #
-        # Pygame's screen coordinate system:
-        #   +x → right edge of screen
-        #   +y → BOTTOM of screen  (y increases downward, unlike math class)
-        #
-        # So "move up on screen" means *decreasing* y → we subtract from y.
-        # This trips up many beginners, so the comments below are explicit.
-        #
-        #   Key   Desired screen movement   Effect on vector
-        #   ----  -------------------------  ----------------
-        #   W     up                         y -= 1
-        #   S     down                       y += 1
-        #   A     left                       x -= 1
-        #   D     right                      x += 1
-
-        direction = pygame.math.Vector2(0, 0)  # start neutral
+        # --- Step 2: Build raw direction vector from WASD ---
+        # Screen y increases downward, so W subtracts from y, S adds.
+        direction = pygame.math.Vector2(0, 0)
 
         if keys[pygame.K_w]:
-            direction.y -= 1   # move toward top of screen (y=0)
+            direction.y -= 1
         if keys[pygame.K_s]:
-            direction.y += 1   # move toward bottom of screen (y=SCREEN_HEIGHT)
+            direction.y += 1
         if keys[pygame.K_a]:
-            direction.x -= 1   # move toward left edge (x=0)
+            direction.x -= 1
         if keys[pygame.K_d]:
-            direction.x += 1   # move toward right edge (x=SCREEN_WIDTH)
+            direction.x += 1
 
-        # At this point `direction` can be one of:
-        #   (0,  0)  – no keys held            length = 0
-        #   (1,  0)  – D only (right)           length = 1
-        #   (-1, 0)  – A only (left)            length = 1
-        #   (0,  1)  – S only (down)            length = 1
-        #   (0, -1)  – W only (up)              length = 1
-        #   (1, -1)  – D + W (up-right)         length = √2 ≈ 1.414  ← problem!
-        #   (1,  1)  – D + S (down-right)       length = √2 ≈ 1.414  ← problem!
-        #   (-1,-1)  – A + W (up-left)          length = √2 ≈ 1.414  ← problem!
-        #   (-1, 1)  – A + S (down-left)        length = √2 ≈ 1.414  ← problem!
-
-        # --- Step 3: Normalize (only when the player is actually moving) ---
-        # We must guard against normalizing the zero vector (0, 0) because
-        # dividing by its length (0) would produce a division-by-zero error.
-        # Vector2.length() returns the Euclidean magnitude: sqrt(x² + y²).
+        # --- Step 3: Normalize to prevent diagonal speed advantage ---
+        # Guard against the zero-vector (no keys held) before normalizing.
         if direction.length() > 0:
-            # normalize() returns a NEW Vector2 with the same direction
-            # but with length exactly 1.0 (a "unit vector").
-            # After this line, ALL 8 possible directions have identical length.
             direction = direction.normalize()
 
-        # --- Step 4: Apply movement with delta time ---
-        # Final displacement this frame:
-        #
-        #   Δpos = direction_unit * speed * dt
-        #
-        # Breaking this down:
-        #   direction_unit  → pure direction, length = 1 (dimensionless)
-        #   speed           → pixels per second (our desired magnitude)
-        #   dt              → seconds per frame (converts "per second" → "per frame")
-        #
-        # Result: pixels moved THIS frame, identical across all frame rates.
-        #
-        # Vector2 supports scalar multiplication natively, so
-        # `direction * self.speed * dt` expands to:
-        #   Vector2(direction.x * speed * dt, direction.y * speed * dt)
-        self.pos += direction * self.speed * dt
+        # Compute the scalar pixel displacement for each axis this frame.
+        # Separating dx and dy here is the first step toward axis separation:
+        # we now have two independent "budget" values to apply one at a time.
+        dx = direction.x * self.speed * dt   # pixels to move on the x-axis
+        dy = direction.y * self.speed * dt   # pixels to move on the y-axis
 
-        # --- Step 5: Sync the hitbox Rect to the new float position ---
-        # After pos moves, the Rect must be repositioned to match.
-        # This is the one-way bridge: float pos → int Rect.
-        # The Rect is now ready for collision queries this frame.
+        # ===================================================================
+        # PHASE A — X-axis movement + collision
+        # ===================================================================
+        # Apply horizontal displacement to the float position first.
+        # The y coordinate is NOT touched here — that is critical.
+        self.pos.x += dx
+
+        # Sync the int Rect to the updated float position.
+        # The Rect is now in the "proposed" x-position before any correction.
         self._sync_rect()
 
-        # --- Step 6: Update the facing angle toward the mouse ---
-        # Kept in its own method to separate locomotion from aiming logic.
+        # Test the Rect against every obstacle in one C-level call.
+        # collidelist() returns the INDEX of the first overlapping Rect in
+        # the list, or -1 if there is no collision.
+        # Using the index (rather than True/False) lets us immediately fetch
+        # the specific obstacle Rect we need for the snap calculation.
+        hit_idx = self.rect.collidelist(obstacles)
+
+        if hit_idx != -1:
+            # A collision occurred on the x-axis.
+            # Retrieve the specific obstacle Rect we hit.
+            hit_rect = obstacles[hit_idx]
+
+            # Determine which side the player came from by inspecting dx.
+            #
+            #   dx > 0  → player moved RIGHT → right edge entered obstacle
+            #             Snap: push the player's right face to the
+            #             obstacle's left face.
+            #
+            #   dx < 0  → player moved LEFT  → left edge entered obstacle
+            #             Snap: push the player's left face to the
+            #             obstacle's right face.
+            #
+            # We do NOT zero out pos.x after snapping — the Rect becomes
+            # the new truth for this axis and we read pos back from it.
+            if dx > 0:
+                # Moving right: our right edge is inside the obstacle.
+                # Push our right edge to the obstacle's left edge.
+                self.rect.right = hit_rect.left
+            else:
+                # Moving left: our left edge is inside the obstacle.
+                # Push our left edge to the obstacle's right edge.
+                self.rect.left = hit_rect.right
+
+            # Re-read pos.x from the snapped Rect so the float position
+            # agrees with the integer hitbox going into the y-axis phase.
+            # The +PLAYER_HALF converts from top-left corner → centre.
+            self.pos.x = self.rect.left + PLAYER_HALF
+
+        # ===================================================================
+        # PHASE B — Y-axis movement + collision
+        # ===================================================================
+        # The x-axis is now fully resolved (or untouched if no collision).
+        # Repeat the exact same process, but only touching pos.y and
+        # only testing top/bottom edges of the obstacle.
+        self.pos.y += dy
+
+        # Sync again so the Rect reflects the proposed y-position.
+        # Note: pos.x was already corrected above, so this sync is safe —
+        # the Rect will show the correct x and the NEW proposed y.
+        self._sync_rect()
+
+        hit_idx = self.rect.collidelist(obstacles)
+
+        if hit_idx != -1:
+            hit_rect = obstacles[hit_idx]
+
+            # dy > 0  → player moved DOWN  → bottom edge entered obstacle
+            #           Snap: push bottom face to obstacle's top face.
+            #
+            # dy < 0  → player moved UP    → top edge entered obstacle
+            #           Snap: push top face to obstacle's bottom face.
+            if dy > 0:
+                self.rect.bottom = hit_rect.top
+            else:
+                self.rect.top = hit_rect.bottom
+
+            # Re-read pos.y from the corrected Rect.
+            self.pos.y = self.rect.top + PLAYER_HALF
+
+        # ===================================================================
+        # Final sync + aim update
+        # ===================================================================
+        # After both axes are resolved, do one last sync so the Rect is
+        # perfectly centred on the (possibly corrected) pos before draw().
+        # This handles the edge case where neither axis triggered a snap
+        # (pos moved freely) — the Rect still needs to reflect the movement.
+        self._sync_rect()
+
+        # Update the facing angle toward the mouse cursor.
         self._update_aim()
 
     # -----------------------------------------------------------------------

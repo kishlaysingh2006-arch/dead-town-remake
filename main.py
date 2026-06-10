@@ -29,6 +29,11 @@ Step 3 additions
 ----------------
   - World class (world.py) — static AABB geometry, warehouse obstacle map
   - Player upgraded with pygame.Rect hitbox centred on position vector
+
+Step 4 additions
+----------------
+  - Axis-separated AABB collision resolution (sliding wall movement)
+  - player.update() now accepts obstacle list from world.all_rects
 """
 
 import sys
@@ -157,12 +162,13 @@ while running:
     # Each entity is responsible for reading input and updating itself;
     # main.py just orchestrates the call order.
     #
-    # player.update(dt) internally:
-    #   1. Reads WASD keys via pygame.key.get_pressed()
-    #   2. Constructs a raw direction Vector2
-    #   3. Normalizes it to prevent diagonal speed boost
-    #   4. Displaces pos by (direction * speed * dt)
-    player.update(dt)
+    # player.update(dt, obstacles) internally:
+    #   1. Reads WASD keys
+    #   2. Normalizes direction vector
+    #   3. X-axis move → collision test → snap if hit
+    #   4. Y-axis move → collision test → snap if hit
+    #   5. Updates aim angle toward mouse
+    player.update(dt, world.all_rects)
 
     # -----------------------------------------------------------------------
     # PHASE 3 – Render
