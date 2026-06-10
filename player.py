@@ -9,6 +9,25 @@ This module defines the Player class, which is responsible for:
   - Applying delta time (dt) so movement is frame-rate independent
   - Calculating the facing angle toward the mouse cursor (mouse-look)
   - Drawing the player and a directional gun-barrel indicator
+  - Exposing a pygame.Rect (hitbox) centred on the position vector
+
+=== Core Concept: The Player Rect ===
+The Player keeps its authoritative position as a Vector2 (float) for
+sub-pixel precision. Each frame, after movement is applied, we derive a
+pygame.Rect centred on that position. This Rect serves two purposes:
+
+  1. COLLISION — the next step will test this Rect against the world's
+     static geometry using Rect.colliderect() / Rect.collidelist().
+
+  2. DRAWING — the player body is now drawn from the Rect's bounds rather
+     than raw pixel coordinates. This guarantees that what you SEE is
+     exactly what the collision system TESTS — no hidden offsets.
+
+Float pos → sync → int Rect → used for collision + drawing
+                       ↑
+             This one-way sync is critical. The Rect is DERIVED from pos,
+             never the other way around. Rect stores only ints, so feeding
+             movement back from Rect → pos would accumulate rounding error.
 
 === Core Concept: pygame.math.Vector2 ===
 A Vector2 is simply a pair of floating-point numbers (x, y) packaged with
@@ -96,7 +115,14 @@ import pygame
 PLAYER_SPEED  = 250   # pixels per second
 
 # Visual representation dimensions.
-PLAYER_RADIUS = 16    # radius of the circle drawn for the player (pixels)
+# PLAYER_SIZE is the side length of the SQUARE hitbox.
+# It replaces the old radius constant so the Rect and the visual are consistent.
+# 32 px × 32 px is a comfortable hitbox for a top-down character at this scale.
+PLAYER_SIZE   = 32    # width and height of the player Rect in pixels
+
+# Half-size precomputed — used to centre the Rect on pos without repeating
+# the division every frame.
+PLAYER_HALF   = PLAYER_SIZE // 2   # 16 px
 
 # Player colour – a vivid cyan stands out well against the dark background.
 PLAYER_COLOR  = (0, 220, 220)
@@ -107,15 +133,11 @@ PLAYER_OUTLINE_COLOR = (0, 140, 140)
 # --- Gun barrel visual constants ---
 
 # How far the barrel line extends beyond the player's edge (pixels).
-# The barrel starts at the player's centre and ends at:
-#   centre + facing_unit_vector * (PLAYER_RADIUS + BARREL_OVERHANG)
-# Adding PLAYER_RADIUS here makes the barrel start visually at the circle's
-# rim, not buried inside it.
-BARREL_OVERHANG = 14   # pixels the barrel sticks out past the circle edge
-
-# Total barrel length from centre = radius + overhang.
-# Computed once as a constant so the draw method stays clean.
-BARREL_LENGTH = PLAYER_RADIUS + BARREL_OVERHANG   # 30 pixels total
+# BARREL_LENGTH now extends from the Rect's centre to the barrel tip.
+# PLAYER_HALF brings us to the edge of the hitbox; BARREL_OVERHANG
+# is the additional protrusion beyond it.
+BARREL_OVERHANG = 14   # pixels the barrel sticks out past the hitbox edge
+BARREL_LENGTH   = PLAYER_HALF + BARREL_OVERHANG   # 30 pixels total from centre
 
 # Thickness of the barrel line in pixels.
 BARREL_WIDTH  = 4
@@ -143,6 +165,11 @@ class Player:
         (pointing right) going clockwise (because screen y increases downward).
         Stored as degrees because pygame's trig-free draw operations don't need
         it, but it's handy to expose for future bullet-spawn direction math.
+
+    rect : pygame.Rect
+        An AABB hitbox centred on self.pos, updated every frame in update().
+        Use this for ALL collision queries — never use self.pos directly
+        against Rect geometry, because pos is float and Rect is int-based.
     """
 
     def __init__(self, x: float, y: float) -> None:
@@ -155,23 +182,24 @@ class Player:
             Starting position in pixels (typically the screen centre).
         """
 
-        # --- Position Vector ---
-        # pygame.math.Vector2 stores (x, y) as floats internally.
-        # We use a float vector rather than integer pixel coordinates because
-        # movement calculations (speed * dt) produce fractional results.
-        # If we rounded to int every frame, slow movement (small dt) would
-        # stutter or not move at all due to truncation.
-        # The float position is only converted to int at draw-time.
+        # --- Position Vector (source of truth for movement) ---
+        # Stored as float so sub-pixel displacement accumulates correctly.
+        # The Rect is always derived from this, never the reverse.
         self.pos = pygame.math.Vector2(x, y)
 
-        # Store speed as an instance attribute so it can later be modified
-        # by power-ups, terrain effects, etc. without touching the constant.
         self.speed = PLAYER_SPEED
-
-        # Initial facing angle: 0° means pointing right along the +x axis.
-        # atan2 will overwrite this every frame once the mouse moves, but
-        # having a sane default prevents a one-frame glitch on startup.
         self.angle: float = 0.0
+
+        # --- Hitbox Rect ---
+        # Initialise the Rect centred on pos.
+        # pygame.Rect(left, top, width, height)
+        # To centre a rect of size S on point P:
+        #   left = P.x - S/2
+        #   top  = P.y - S/2
+        # We call _sync_rect() to avoid duplicating that formula here and
+        # in update(), keeping the centring logic in exactly one place.
+        self.rect = pygame.Rect(0, 0, PLAYER_SIZE, PLAYER_SIZE)
+        self._sync_rect()   # set rect.topleft correctly right away
 
     # -----------------------------------------------------------------------
     def update(self, dt: float) -> None:
@@ -261,10 +289,42 @@ class Player:
         #   Vector2(direction.x * speed * dt, direction.y * speed * dt)
         self.pos += direction * self.speed * dt
 
-        # --- Step 5: Update the facing angle toward the mouse ---
-        # This is kept in its own method to separate concerns: locomotion
-        # logic lives above, aiming logic lives below.
+        # --- Step 5: Sync the hitbox Rect to the new float position ---
+        # After pos moves, the Rect must be repositioned to match.
+        # This is the one-way bridge: float pos → int Rect.
+        # The Rect is now ready for collision queries this frame.
+        self._sync_rect()
+
+        # --- Step 6: Update the facing angle toward the mouse ---
+        # Kept in its own method to separate locomotion from aiming logic.
         self._update_aim()
+
+    # -----------------------------------------------------------------------
+    def _sync_rect(self) -> None:
+        """
+        Centre self.rect on self.pos.
+
+        Called after every position update so the hitbox always reflects
+        the current location.
+
+        Why a separate method?
+        ----------------------
+        The centring formula (topleft = pos - half_size) is used in both
+        __init__ and update().  Isolating it here obeys the DRY principle
+        (Don't Repeat Yourself) — one place to fix if PLAYER_SIZE changes.
+
+        The conversion from float → int is handled implicitly by Rect:
+        assigning a float to rect.x or rect.centerx truncates to int.
+        We use round() explicitly to minimise the half-pixel bias that
+        plain truncation introduces.
+        """
+        # Set the rect's top-left corner so its centre lands on pos.
+        # round() gives us the nearest integer, which is more accurate than
+        # int() (which always floors, biasing movement upward and leftward).
+        self.rect.topleft = (
+            round(self.pos.x) - PLAYER_HALF,
+            round(self.pos.y) - PLAYER_HALF,
+        )
 
     # -----------------------------------------------------------------------
     def _update_aim(self) -> None:
@@ -350,13 +410,17 @@ class Player:
     # -----------------------------------------------------------------------
     def draw(self, surface: pygame.Surface) -> None:
         """
-        Renders the player body (circle) and the directional gun barrel (line)
-        onto `surface` using Pygame's primitive drawing functions.
+        Renders the player body (rectangle) and the directional gun barrel
+        (line) onto `surface` using Pygame's primitive drawing functions.
+
+        Visual is now driven entirely by self.rect, which is derived from
+        self.pos each frame. This ensures the drawn shape is pixel-perfect
+        with the collision hitbox — you see exactly what you collide with.
 
         Draw order within this method:
-          1. Filled circle  — the player body
-          2. Barrel line    — drawn on top so it's always visible
-          3. Outline ring   — drawn last so it sits over both body and barrel
+          1. Filled rectangle  — the player body (same bounds as hitbox)
+          2. Barrel line       — drawn on top so it's always visible
+          3. Outline border    — drawn last, sits over body and barrel
 
         Parameters
         ----------
@@ -364,40 +428,24 @@ class Player:
             The display surface returned by pygame.display.set_mode().
         """
 
-        # Convert the float Vector2 position to an integer (x, y) tuple for
-        # the drawing API.  We use round() rather than int() to avoid a visual
-        # half-pixel bias that makes movement look slightly sluggish upward/left.
-        draw_pos = (round(self.pos.x), round(self.pos.y))
-
-        # --- Draw 1: Filled body circle ---
-        pygame.draw.circle(surface, PLAYER_COLOR, draw_pos, PLAYER_RADIUS)
+        # --- Draw 1: Filled body rectangle ---
+        # pygame.draw.rect() accepts a Rect directly — no manual (x,y,w,h)
+        # tuple needed. width=0 (default omitted) = filled rectangle.
+        pygame.draw.rect(surface, PLAYER_COLOR, self.rect)
 
         # --- Draw 2: Gun barrel line ---
-        # We need the barrel's endpoint in (x, y) pixel coordinates.
-        #
-        # self.angle is the angle (degrees) that atan2 gave us.
-        # To project BARREL_LENGTH pixels along that angle we reverse the
-        # atan2 process using cos and sin:
-        #
-        #   cos(θ) gives the x-component of a unit vector at angle θ
-        #   sin(θ) gives the y-component of a unit vector at angle θ
-        #
-        # Multiplying both by BARREL_LENGTH scales the unit vector to the
-        # desired length, then adding self.pos offsets it to world coordinates.
-        #
-        # math.cos / math.sin expect RADIANS, so we convert back from degrees.
-        angle_rad = math.radians(self.angle)
+        # The barrel starts at the Rect's centre and projects outward.
+        # self.rect.center is a (int, int) tuple maintained automatically
+        # by Pygame whenever rect.topleft changes.
+        cx, cy = self.rect.center    # integer centre of the hitbox
 
-        barrel_end_x = self.pos.x + math.cos(angle_rad) * BARREL_LENGTH
-        barrel_end_y = self.pos.y + math.sin(angle_rad) * BARREL_LENGTH
+        angle_rad    = math.radians(self.angle)
+        barrel_end_x = cx + math.cos(angle_rad) * BARREL_LENGTH
+        barrel_end_y = cy + math.sin(angle_rad) * BARREL_LENGTH
+        barrel_end   = (round(barrel_end_x), round(barrel_end_y))
 
-        # Round to int for the drawing API (same reason as draw_pos above).
-        barrel_end = (round(barrel_end_x), round(barrel_end_y))
+        pygame.draw.line(surface, BARREL_COLOR, (cx, cy), barrel_end, BARREL_WIDTH)
 
-        # Draw the barrel as a thick line from player centre to barrel tip.
-        # pygame.draw.line(surface, color, start_pos, end_pos, width)
-        pygame.draw.line(surface, BARREL_COLOR, draw_pos, barrel_end, BARREL_WIDTH)
-
-        # --- Draw 3: Outline ring (drawn last = always on top) ---
-        # The last argument (width=2) means "border only, 2px thick".
-        pygame.draw.circle(surface, PLAYER_OUTLINE_COLOR, draw_pos, PLAYER_RADIUS, 2)
+        # --- Draw 3: Outline border (drawn last = always on top) ---
+        # width=2 draws only the border, leaving the fill intact.
+        pygame.draw.rect(surface, PLAYER_OUTLINE_COLOR, self.rect, 2)

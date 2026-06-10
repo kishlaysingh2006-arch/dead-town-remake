@@ -24,15 +24,18 @@ Example:
 Step 2 additions
 ----------------
   - Player class (player.py) — WASD movement, Vector2, normalization, dt
+
+Step 3 additions
+----------------
+  - World class (world.py) — static AABB geometry, warehouse obstacle map
+  - Player upgraded with pygame.Rect hitbox centred on position vector
 """
 
-import sys          # Used to exit cleanly via sys.exit()
-import pygame       # The core library driving our 2D game
+import sys
+import pygame
 
-# Import our Player entity from its own module.
-# Keeping each entity in a separate file prevents main.py from growing into
-# an unmanageable monolith as the game expands.
 from player import Player
+from world  import World          # static geometry / collision map
 
 
 # ---------------------------------------------------------------------------
@@ -85,13 +88,14 @@ clock = pygame.time.Clock()
 # ---------------------------------------------------------------------------
 # Game State
 # ---------------------------------------------------------------------------
-# `running` is the single flag that controls the main loop lifecycle.
 running = True
 
-# --- Instantiate the Player ---
-# We spawn the player at the centre of the screen.
-# SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 maps directly to pixel coordinates.
-# The Player stores this as a Vector2 internally for sub-pixel precision.
+# Build the static world geometry.
+# Passing screen dimensions lets World construct its boundary walls without
+# hard-coding 800/600 in two different files.
+world = World(SCREEN_WIDTH, SCREEN_HEIGHT)
+
+# Spawn player at screen centre.
 player = Player(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
 
 
@@ -169,10 +173,10 @@ while running:
     # frames accumulate on the surface.
     screen.fill(BG_COLOR)
 
-    # --- Draw game objects here (sprites, HUD, etc.) ---
-    # Objects are drawn on top of the freshly cleared background.
-    # Draw order matters: things drawn last appear on top.
-    # For now, the player is the only object in the world.
+    # Draw order matters — things drawn later appear on top.
+    # 1. World geometry (walls + obstacles) — the static background layer.
+    # 2. Player — always rendered on top of the environment.
+    world.draw(screen)
     player.draw(screen)
 
     # pygame uses double-buffering:
