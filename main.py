@@ -34,13 +34,21 @@ Step 4 additions
 ----------------
   - Axis-separated AABB collision resolution (sliding wall movement)
   - player.update() now accepts obstacle list from world.all_rects
+
+Step 5 additions
+----------------
+  - Bullet class (bullet.py) — cos/sin velocity vector, dt movement, culling
+  - Left-click spawns a bullet from the barrel tip at player.angle
+  - bullets list managed each frame: update → cull dead → draw
 """
 
 import sys
+import math
 import pygame
 
-from player import Player
-from world  import World          # static geometry / collision map
+from player import Player, BARREL_LENGTH as PLAYER_BARREL_LENGTH
+from world  import World
+from bullet import Bullet         # projectile fired by the player
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +111,15 @@ world = World(SCREEN_WIDTH, SCREEN_HEIGHT)
 # Spawn player at screen centre.
 player = Player(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
 
+# ---------------------------------------------------------------------------
+# Bullet list
+# ---------------------------------------------------------------------------
+# All active Bullet instances live here. The list grows when the player fires
+# and shrinks when bullets leave the screen (culled each frame).
+# Using a plain list is fine at this scale; a spatial hash or pool would only
+# be necessary with hundreds of simultaneous projectiles.
+bullets: list[Bullet] = []
+
 
 # ---------------------------------------------------------------------------
 # Main Game Loop
@@ -155,6 +172,34 @@ while running:
             if event.key == pygame.K_ESCAPE:
                 running = False
 
+        # --- LEFT MOUSE BUTTON: fire a bullet ---
+        # MOUSEBUTTONDOWN fires once per click (not every frame while held),
+        # which is correct for a semi-automatic weapon.
+        # event.button == 1 is the left mouse button.
+        # (button 2 = middle, button 3 = right, 4/5 = scroll wheel)
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            # Spawn the bullet at the TIP of the gun barrel, not the player
+            # centre. This prevents the bullet from appearing to come from
+            # the middle of the body, which looks wrong.
+            #
+            # The barrel tip is PLAYER_BARREL_LENGTH pixels away from the
+            # player centre along the current facing angle. We reconstruct
+            # that point using the same cos/sin projection that draw() uses
+            # when rendering the barrel line — guaranteeing they match.
+            #
+            # player.angle is in degrees (stored for readability).
+            # cos/sin require radians — convert once here.
+            angle_rad = math.radians(player.angle)
+            spawn_x   = player.pos.x + math.cos(angle_rad) * PLAYER_BARREL_LENGTH
+            spawn_y   = player.pos.y + math.sin(angle_rad) * PLAYER_BARREL_LENGTH
+
+            # Construct the bullet with spawn position, facing angle, and
+            # screen dimensions for out-of-bounds culling.
+            bullets.append(
+                Bullet(spawn_x, spawn_y, player.angle,
+                       SCREEN_WIDTH, SCREEN_HEIGHT)
+            )
+
     # -----------------------------------------------------------------------
     # PHASE 2 – State Update
     # -----------------------------------------------------------------------
@@ -170,6 +215,15 @@ while running:
     #   5. Updates aim angle toward mouse
     player.update(dt, world.all_rects)
 
+    # --- Update all active bullets ---
+    # Each bullet moves itself forward by vel * dt.
+    # After updating, cull any bullets that flew off-screen.
+    # List comprehension builds a NEW list containing only alive bullets.
+    # This is safer than deleting items while iterating (index-skip bug).
+    for bullet in bullets:
+        bullet.update(dt)
+    bullets = [b for b in bullets if b.alive]
+
     # -----------------------------------------------------------------------
     # PHASE 3 – Render
     # -----------------------------------------------------------------------
@@ -179,10 +233,13 @@ while running:
     # frames accumulate on the surface.
     screen.fill(BG_COLOR)
 
-    # Draw order matters — things drawn later appear on top.
-    # 1. World geometry (walls + obstacles) — the static background layer.
-    # 2. Player — always rendered on top of the environment.
+    # Draw order:
+    # 1. World geometry — static background layer
+    # 2. Bullets — behind the player so the barrel visually "fires" them
+    # 3. Player — always on top
     world.draw(screen)
+    for bullet in bullets:
+        bullet.draw(screen)
     player.draw(screen)
 
     # pygame uses double-buffering:
