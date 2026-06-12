@@ -40,6 +40,12 @@ Step 5 additions
   - Bullet class (bullet.py) — cos/sin velocity vector, dt movement, culling
   - Left-click spawns a bullet from the barrel tip at player.angle
   - bullets list managed each frame: update → cull dead → draw
+
+Step 6 additions
+----------------
+  - bullet.check_collisions(world.all_rects) — obstacle hit detection
+  - Bullets die on wall/obstacle contact (alive flag → list comprehension cull)
+  - Deep GC / iterator-invalidation education in bullet.py module docstring
 """
 
 import sys
@@ -215,13 +221,38 @@ while running:
     #   5. Updates aim angle toward mouse
     player.update(dt, world.all_rects)
 
-    # --- Update all active bullets ---
-    # Each bullet moves itself forward by vel * dt.
-    # After updating, cull any bullets that flew off-screen.
-    # List comprehension builds a NEW list containing only alive bullets.
-    # This is safer than deleting items while iterating (index-skip bug).
+    # --- Update all active bullets and test obstacle collisions ---
+    #
+    # LIFECYCLE MANAGEMENT — the full pattern explained:
+    #
+    #   PHASE A: Update every bullet (move it, check screen bounds).
+    #   PHASE B: Check every bullet against solid geometry.
+    #   PHASE C: Rebuild the list, keeping only survivors.
+    #
+    # Phases A and B both only SET bullet.alive = False — they never remove
+    # from the list. This is deliberate. Removing an item from a list while
+    # a for-loop is iterating over it causes Python's internal index pointer
+    # to skip the item immediately after the removed one (iterator
+    # invalidation). See bullet.py's module docstring for the full worked
+    # example of that bug and all three safe alternatives.
+    #
+    # PHASE A — movement + screen-bounds culling
     for bullet in bullets:
         bullet.update(dt)
+
+    # PHASE B — obstacle collision: walls + interior crates/pillars.
+    # We only test bullets that are still alive after Phase A — no point
+    # collision-testing a bullet that already flew off-screen.
+    for bullet in bullets:
+        if bullet.alive:
+            bullet.check_collisions(world.all_rects)
+
+    # PHASE C — cull the dead.
+    # List comprehension iterates the OLD list without mutation, then
+    # rebinds `bullets` to a new list containing only alive bullets.
+    # Dead Bullet objects now have zero references → Python's reference-
+    # counting GC reclaims their memory immediately, automatically.
+    # No manual `del`, no memory leak.
     bullets = [b for b in bullets if b.alive]
 
     # -----------------------------------------------------------------------

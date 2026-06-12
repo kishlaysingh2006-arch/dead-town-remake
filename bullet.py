@@ -67,18 +67,126 @@ at the moment we construct the bullet's velocity vector. After that,
 the bullet works purely with (vx, vy) and never needs the angle again.
 
 =============================================================================
-LIFETIME AND OUT-OF-BOUNDS CULLING
+CORE CONCEPT: Object Lifecycles and "Garbage Collection" in Game Development
 =============================================================================
-Bullets that leave the screen must be removed. Without culling, a List of
-bullets would grow forever, eating memory and CPU cycles for invisible
-projectiles that will never hit anything.
 
-We flag bullets with `self.alive = False` when they exit the screen bounds.
-main.py removes dead bullets from the list after each update pass:
+In a game, objects are born, live for a while, then must die cleanly.
+Managing that death is called "lifecycle management" or, informally,
+"garbage collection" (though that term technically refers to the language
+runtime's automatic memory reclamation — Python does have a real GC).
+
+--- Why bullets need explicit lifecycle management ---
+A bullet object takes up memory and CPU time:
+  • Its entry in the bullets list holds a reference (keeps it in memory).
+  • bullet.update(dt) runs every frame — wasted work for an off-screen bullet.
+  • bullet.draw() runs every frame — drawing invisible pixels wastes the GPU.
+
+Without culling, every shot ever fired stays in memory and is processed
+forever. After a few minutes of shooting, you'd have thousands of invisible
+bullets eating CPU and memory — a classic "memory leak" pattern.
+
+--- The `alive` flag approach ---
+We use a boolean flag `self.alive` as a deferred destruction signal:
+  1. bullet.update() sets alive=False when the bullet should die.
+  2. bullet.check_collisions() also sets alive=False on obstacle hit.
+  3. main.py reads the flag AFTER the update loop and rebuilds the list.
+
+This separates "deciding to die" from "actually being removed", which is
+the safe pattern. The alternative — removing from the list mid-loop — has
+a nasty bug described below.
+
+=============================================================================
+THE ITERATOR INVALIDATION BUG: Why you can't delete while iterating
+=============================================================================
+
+This is one of the most common bugs beginners encounter. Understand it once
+and you'll never hit it again.
+
+--- The bug, illustrated ---
+
+Suppose bullets = [A, B, C, D] and we want to remove B and D.
+
+Attempt: remove inside a for-loop:
+
+    for bullet in bullets:          # Python internally tracks index i=0
+        if should_die(bullet):
+            bullets.remove(bullet)
+
+  Iteration 1: i=0, bullet=A. No remove. Move to i=1.
+  Iteration 2: i=1, bullet=B. Remove B. List is now [A, C, D].
+               Python advances to i=2... which is now D (C was at 1!).
+               C is SKIPPED entirely. ← The bug.
+  Iteration 3: i=2, bullet=D. Remove D. List is now [A, C].
+               Python advances to i=3 — past end of list. Loop ends.
+
+Result: C was never processed. In a game this means one bullet per frame
+gets skipped — it stops moving, or stops being checked for collisions.
+Worse, the symptom appears random because it only happens when two
+adjacent bullets die in the same frame.
+
+--- Fix 1: Iterate backwards ---
+Removing from the END of the list doesn't shift earlier indices:
+
+    for i in range(len(bullets) - 1, -1, -1):   # count down from last index
+        if should_die(bullets[i]):
+            bullets.pop(i)   # safe: only shifts items AFTER i, which we won't visit
+
+This works, but the backwards range is a bit cryptic for readers.
+
+--- Fix 2: Build a new list (list comprehension) — our chosen approach ---
+
     bullets = [b for b in bullets if b.alive]
 
-This is safer than removing items from a list while iterating over it,
-which causes index-skipping bugs in Python.
+Python iterates the OLD list fully (no mutation), then replaces the
+reference `bullets` with a brand-new list containing only survivors.
+The dead Bullet objects now have zero references pointing to them,
+so Python's reference-counting GC reclaims their memory automatically.
+
+This is the most Pythonic approach: readable, safe, and creates no
+hidden state. The cost is one list allocation per frame, which is
+negligible for the bullet counts in this game.
+
+--- Fix 3: Separate "to_remove" list ---
+Collect indices or objects during iteration, remove afterwards:
+
+    to_remove = []
+    for i, bullet in enumerate(bullets):
+        if should_die(bullet):
+            to_remove.append(i)
+    for i in reversed(to_remove):   # remove back-to-front to preserve indices
+        bullets.pop(i)
+
+This is useful when you need to do more than just filter (e.g., spawn a
+particle effect for each removed bullet), but is more verbose than the
+comprehension approach for simple culling.
+
+--- Python's reference-counting garbage collector ---
+Python tracks how many variables point to each object (the "reference count").
+When that count hits zero, the memory is freed immediately.
+
+When we do:   bullets = [b for b in bullets if b.alive]
+  • Old list object's ref count drops to 0 → freed.
+  • Each dead Bullet's ref count drops to 0 → freed.
+  • All memory reclaimed in the same expression, no manual del needed.
+
+This is why Python rarely has "memory leaks" from temporary objects — as
+long as you stop holding references, the GC does the rest automatically.
+
+=============================================================================
+BULLET–OBSTACLE COLLISION
+=============================================================================
+A bullet is a fast-moving point. We approximate it with a small square Rect
+(side = BULLET_RADIUS * 2) for collision testing rather than a circle,
+because pygame.Rect.collidelist() is a C-level function and far faster than
+any Python circle-vs-rect intersection math we could write.
+
+The approximation error (square vs circle) is ± BULLET_RADIUS pixels — at
+most 4 px — which is imperceptible at 600 px/s bullet speed.
+
+If the bullet's Rect overlaps any obstacle Rect, the bullet dies instantly.
+No bounce, no penetration — this is correct for solid stone walls and
+wooden crates. Ricochet behaviour could be added later by reflecting the
+velocity vector across the obstacle's surface normal.
 """
 
 import math
@@ -118,8 +226,12 @@ class Bullet:
         Never changes after init — bullets travel in a straight line.
 
     alive : bool
-        True while the bullet is inside the screen.  Set to False when the
-        bullet exits; main.py removes it from the active list that frame.
+        True while the bullet is active. Set to False by update() when the
+        bullet leaves the screen, or by check_collisions() when it hits an
+        obstacle. main.py reads this flag and rebuilds the list each frame,
+        dropping any bullet whose alive flag is False.
+        See the module-level docstring for a full explanation of WHY we use
+        a flag + post-loop filter rather than removing mid-iteration.
     """
 
     def __init__(self, x: float, y: float, angle_degrees: float,
@@ -180,10 +292,11 @@ class Bullet:
     # -----------------------------------------------------------------------
     def update(self, dt: float) -> None:
         """
-        Advance the bullet's position by vel * dt and mark it dead if it
-        has left the visible screen area.
+        Advance the bullet's position by vel * dt, then check whether it
+        has left the visible screen and mark it dead if so.
 
-        Called every frame for every bullet in main.py's bullet list.
+        Obstacle collision is handled separately in check_collisions() so
+        that each responsibility lives in its own clearly named method.
 
         Parameters
         ----------
@@ -193,17 +306,81 @@ class Bullet:
 
         # Move the bullet along its pre-computed velocity vector.
         # vel is in pixels/second; multiplying by dt converts to pixels/frame.
-        # This is identical to how the player moves — frame-rate independent.
         self.pos += self.vel * dt
 
         # --- Out-of-bounds culling ---
-        # Check whether the bullet centre has left the screen rectangle.
-        # We use a small margin (BULLET_RADIUS) so a bullet is only removed
-        # once it is fully off-screen, not the moment its centre crosses.
+        # Use a BULLET_RADIUS margin so a bullet is removed only once it is
+        # fully off-screen, not the instant its centre crosses the edge.
+        # This prevents a visible "pop" for bullets grazing the screen edge.
         margin = BULLET_RADIUS
         if (self.pos.x < -margin or self.pos.x > self._screen_w + margin or
                 self.pos.y < -margin or self.pos.y > self._screen_h + margin):
-            # Signal to main.py that this bullet should be removed.
+            # Deferred destruction: set the flag now, main.py removes later.
+            # See the module docstring for why we don't remove here directly.
+            self.alive = False
+
+    # -----------------------------------------------------------------------
+    def check_collisions(self, obstacles: list) -> None:
+        """
+        Test this bullet's bounding Rect against every obstacle Rect.
+        If any overlap is found, mark the bullet dead.
+
+        Called by main.py once per frame, after update(), for every bullet
+        that is still alive.  Separating movement (update) from collision
+        testing (here) keeps each method focused on one concern.
+
+        --- Why a Rect for a circular bullet? ---
+        We build a small square pygame.Rect around the bullet's centre and
+        call Rect.collidelist() — a C-level function — rather than writing
+        Python circle-vs-rect math. The approximation error is at most
+        BULLET_RADIUS pixels (≈ 4 px), which is invisible at 600 px/s.
+
+        --- The collision Rect ---
+        pygame.Rect(left, top, width, height)
+        We want a square of side (BULLET_RADIUS * 2) centred on self.pos:
+            left = pos.x - BULLET_RADIUS
+            top  = pos.y - BULLET_RADIUS
+            w = h = BULLET_RADIUS * 2
+
+        This Rect is created fresh each call — it is only needed for the
+        duration of the test and is immediately discarded.  We never store
+        it as self.rect because bullets have no persistent collision body
+        (unlike the player, which keeps its Rect between frames for the
+        axis-separated movement system).
+
+        Parameters
+        ----------
+        obstacles : list[pygame.Rect]
+            All solid world Rects (world.all_rects from main.py).
+            Walls AND interior obstacles are included so bullets cannot
+            pass through the boundary walls either.
+        """
+
+        # Build a temporary bounding Rect centred on the bullet position.
+        # int() is safe here — sub-pixel precision is not needed for a
+        # collision test that will immediately destroy the bullet anyway.
+        bullet_rect = pygame.Rect(
+            int(self.pos.x) - BULLET_RADIUS,   # left edge
+            int(self.pos.y) - BULLET_RADIUS,   # top edge
+            BULLET_RADIUS * 2,                  # width
+            BULLET_RADIUS * 2,                  # height
+        )
+
+        # collidelist() tests bullet_rect against every Rect in obstacles.
+        # It returns the INDEX of the first hit, or -1 for no collision.
+        # We only need to know WHETHER a hit occurred (not which obstacle),
+        # so we only check for != -1.
+        #
+        # This single C-level call is equivalent to:
+        #   for obs in obstacles:
+        #       if bullet_rect.colliderect(obs): ...
+        # but faster because the loop runs in compiled C, not Python.
+        if bullet_rect.collidelist(obstacles) != -1:
+            # The bullet has struck a solid surface — kill it.
+            # The list comprehension in main.py will remove it next frame.
+            #
+            # Future extension point: before setting alive=False, you could
+            # spawn a particle effect, play a sound, or decrease obstacle HP.
             self.alive = False
 
     # -----------------------------------------------------------------------
