@@ -55,6 +55,7 @@ import pygame
 from player import Player, BARREL_LENGTH as PLAYER_BARREL_LENGTH
 from world  import World
 from bullet import Bullet         # projectile fired by the player
+from zombie import Zombie         # enemy entity with Seek AI
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +126,18 @@ player = Player(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
 # Using a plain list is fine at this scale; a spatial hash or pool would only
 # be necessary with hundreds of simultaneous projectiles.
 bullets: list[Bullet] = []
+
+# ---------------------------------------------------------------------------
+# Zombie list
+# ---------------------------------------------------------------------------
+# Spawn a small group of zombies at positions that don't overlap the player
+# or the interior obstacles. Placed near the corners of the playable area
+# so they have to navigate around the warehouse furniture to reach the player.
+zombies: list[Zombie] = [
+    Zombie(100, 500),   # lower-left area
+    Zombie(680, 480),   # lower-right area
+    Zombie(650, 120),   # upper-right area
+]
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +234,12 @@ while running:
     #   5. Updates aim angle toward mouse
     player.update(dt, world.all_rects)
 
+    # --- Update all zombies ---
+    # Each zombie receives dt, the player's current position, and the full
+    # obstacle list so it can seek the player and slide against walls.
+    for zombie in zombies:
+        zombie.update(dt, player.pos, world.all_rects)
+
     # --- Update all active bullets and test obstacle collisions ---
     #
     # LIFECYCLE MANAGEMENT — the full pattern explained:
@@ -271,6 +290,8 @@ while running:
     world.draw(screen)
     for bullet in bullets:
         bullet.draw(screen)
+    for zombie in zombies:
+        zombie.draw(screen)
     player.draw(screen)
 
     # pygame uses double-buffering:
