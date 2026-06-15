@@ -59,6 +59,13 @@ Step 8 additions
   - GameClock class (game_clock.py) — four-phase day/night state machine
   - darkness_surface — full-screen overlay whose alpha tracks GameClock
   - Debug HUD: current phase label rendered with pygame.font each frame
+
+Step 9 additions
+----------------
+  - darkness_surface rebuilt as a plain (non-SRCALPHA) surface with colorkey
+  - Player light source: circle "punched" through darkness via colorkey trick
+  - LIGHT_RADIUS constant controls the visible radius around the player
+  - Soft gradient ring drawn between full-light and full-dark for smooth falloff
 """
 
 import sys
@@ -93,6 +100,28 @@ TARGET_FPS = 60
 # A dark grey (30, 30, 30) is easy on the eyes and provides good contrast
 # for bright game sprites later.
 BG_COLOR = (30, 30, 30)
+
+# ---------------------------------------------------------------------------
+# Lighting constants
+# ---------------------------------------------------------------------------
+
+# Radius of the fully transparent "light pool" around the player, in pixels.
+# Everything inside this circle is fully visible regardless of darkness_alpha.
+# Tune this to make the game feel more or less claustrophobic at night.
+LIGHT_RADIUS = 120   # pixels
+
+# The "magic" colorkey colour used to punch a transparent hole in the
+# darkness surface.  Pure magenta (255, 0, 255) is the traditional choice
+# because it never appears in natural game art, making false positives
+# (accidental transparent pixels elsewhere) essentially impossible.
+# See the render section for a full explanation of how colorkey transparency
+# works and why it is the right tool for this job.
+COLORKEY = (255, 0, 255)
+
+# Number of gradient rings drawn around the hard light edge to soften the
+# transition from lit to dark.  More rings = smoother but slightly more
+# CPU work.  8 is imperceptible from 16 at this scale.
+GRADIENT_STEPS = 8
 
 
 # ---------------------------------------------------------------------------
@@ -141,20 +170,88 @@ player = Player(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
 # and computes darkness_alpha (0–230) each frame.
 game_clock = GameClock()
 
-# The darkness overlay is a single Surface the same size as the screen.
-# Every frame we set its alpha to game_clock.darkness_alpha and blit it
-# on top of all game geometry.  The surface itself is pure black (0,0,0) —
-# only the alpha channel changes.
+# ---------------------------------------------------------------------------
+# Darkness / lighting surface
+# ---------------------------------------------------------------------------
 #
-# Why a dedicated Surface instead of screen.fill((0,0,0,alpha))?
-# screen.fill() does not support per-pixel alpha on the main display surface.
-# A separate Surface created with pygame.SRCALPHA DOES support variable
-# transparency and can be blitted onto any target with set_alpha().
+# =============================================================================
+# CORE CONCEPT: Two types of Pygame Surface transparency
+# =============================================================================
 #
-# pygame.SRCALPHA creates the surface with a built-in alpha channel, which
-# is required for set_alpha() to have any visible effect.
-darkness_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-darkness_surface.fill((0, 0, 0))   # solid black; alpha is controlled separately
+# Pygame offers two independent transparency mechanisms.  Understanding when
+# to use each is one of the most important Surface-related skills.
+#
+# --- Type 1: Per-surface alpha  (set_alpha) ---
+#   A single integer (0–255) applied uniformly to the ENTIRE surface.
+#   Every pixel on the surface is drawn at this opacity when blitted.
+#   Set with:  surface.set_alpha(value)
+#   Use when:  you want to fade an entire image in/out (e.g., a GUI panel,
+#              a screen-wipe transition, our darkness overlay).
+#   Limitation: every pixel gets the SAME alpha — you cannot have one region
+#               opaque and another transparent using this method alone.
+#
+# --- Type 2: Per-pixel alpha  (pygame.SRCALPHA) ---
+#   Each pixel stores its own (R, G, B, A) value.  Pixels can have different
+#   alpha values — fully opaque next to fully transparent on the same surface.
+#   Created with:  pygame.Surface((w, h), pygame.SRCALPHA)
+#   Use when:  you need irregular transparent shapes (sprite cutouts, soft
+#              glows, explosion particles with feathered edges).
+#   Limitation: SRCALPHA surfaces are significantly SLOWER to blit because
+#               SDL must blend every pixel individually.
+#   FATAL CONFLICT: set_alpha() is IGNORED on SRCALPHA surfaces.  The two
+#               systems cannot be combined on the same surface.  This was the
+#               bug in the previous architecture — SRCALPHA was used and then
+#               set_alpha() was called expecting a global fade, which silently
+#               did nothing.
+#
+# --- Type 3: Colorkey transparency  (set_colorkey) ---
+#   A single "magic colour" is designated as fully transparent.  Any pixel
+#   drawn in exactly that colour becomes invisible when blitted; all other
+#   pixels are fully opaque.
+#   Set with:  surface.set_colorkey(color)
+#   Why it works alongside set_alpha():
+#              Colorkey is a lookup at blit time — it does not write anything
+#              to a per-pixel alpha channel, so it does not conflict with
+#              set_alpha().  set_alpha() controls overall fade opacity;
+#              colorkey controls which specific pixels are skipped entirely.
+#              These two mechanisms compose cleanly.
+#
+# =============================================================================
+# OUR STRATEGY: plain surface + colorkey + set_alpha
+# =============================================================================
+#
+# We need both of the following simultaneously:
+#   a) A shaped "hole" at the player position (light circle is transparent).
+#   b) The whole surface fades in/out via game_clock.darkness_alpha.
+#
+# A plain surface (no SRCALPHA flag) with a colorkey is the only option that
+# supports both.  The render recipe each frame:
+#
+#   1. darkness_surface.fill((0,0,0))
+#      → Reset to solid black — covers the whole screen.
+#
+#   2. pygame.draw.circle(darkness_surface, COLORKEY, player_pos, LIGHT_RADIUS)
+#      → Paint the light pool in the magic color.
+#
+#   3. darkness_surface.set_colorkey(COLORKEY)
+#      → At blit time, every magenta pixel is treated as fully transparent.
+#         The circle becomes a "hole" through which the game world shows.
+#
+#   4. Draw gradient rings (see render phase) to soften the hard edge.
+#
+#   5. darkness_surface.set_alpha(int(game_clock.darkness_alpha))
+#      → Scales the opacity of ALL drawn (non-colorkey) pixels from 0 to 230.
+#         At alpha=0 the black surface is invisible (daytime).
+#         At alpha=230 the black surface is nearly opaque (night).
+#
+#   6. screen.blit(darkness_surface, (0, 0))
+#      → Composites the darkness + hole onto the game world below.
+#
+# Colorkey lookup runs entirely in compiled C at blit time — it is
+# effectively free compared to per-pixel SRCALPHA blending.  This is the
+# standard technique for "fog of war" and lantern/torch light in 2D games.
+
+darkness_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
 
 # ---------------------------------------------------------------------------
 # Debug / HUD font
@@ -532,23 +629,114 @@ while running:
     player.draw(screen)
 
     # -----------------------------------------------------------------------
-    # Darkness overlay — drawn AFTER all game geometry, BEFORE the HUD.
+    # Darkness overlay with player light source
     # -----------------------------------------------------------------------
-    # Layer order matters here:
-    #   Game world (walls, entities) → darkness overlay → HUD text
-    #
-    # If we drew the HUD before the overlay, the text would be darkened
-    # along with the world — at full night alpha=230 it would be nearly
-    # invisible.  Drawing it after ensures the debug text is always readable.
-    #
-    # set_alpha() sets the GLOBAL transparency of the entire surface.
-    # Range: 0 (fully transparent, invisible) to 255 (fully opaque).
-    # We convert to int because set_alpha() requires an integer.
-    #
-    # When darkness_alpha == 0  (DAY):   blit does nothing visible.
-    # When darkness_alpha == 230 (NIGHT): almost all light is blocked.
-    darkness_surface.set_alpha(int(game_clock.darkness_alpha))
-    screen.blit(darkness_surface, (0, 0))
+    # This block only does visible work when darkness_alpha > 0.
+    # During full daytime (alpha == 0) the blit is effectively a no-op,
+    # so we skip all the surface prep to avoid wasted work.
+    if game_clock.darkness_alpha > 0:
+
+        # --- Step 1: Reset surface to solid black ---
+        # We MUST refill every frame because the player moves — last frame's
+        # hole is in the wrong position and must be overwritten.
+        # fill() is a single C memset-style call: essentially free.
+        darkness_surface.fill((0, 0, 0))
+
+        # Grab the player's integer screen position for all drawing below.
+        # player.rect.center is kept up-to-date by _sync_rect() every frame.
+        light_pos = player.rect.center   # (int x, int y) tuple
+
+        # --- Step 2: Punch the hard light circle ---
+        # Draw a solid circle in COLORKEY (magenta) at the player's position.
+        # After set_colorkey() is called, every pixel in this exact colour
+        # becomes fully transparent when blitted to the screen.
+        #
+        # Why magenta (255, 0, 255)?
+        # It is the universal "this colour means transparent" convention in
+        # sprite work and game tooling.  It never appears in natural game art
+        # (no stone wall or zombie is pure magenta), so there is zero risk of
+        # accidentally making a non-light pixel transparent.
+        pygame.draw.circle(darkness_surface, COLORKEY, light_pos, LIGHT_RADIUS)
+
+        # --- Step 3: Soft gradient falloff rings ---
+        #
+        # A hard circle edge looks artificial — a real torch or lantern casts
+        # light that fades gradually into darkness.  We fake this by drawing
+        # several concentric rings just OUTSIDE the main circle, each one
+        # slightly larger and progressively more opaque (less transparent).
+        #
+        # Each ring is drawn as a filled circle in a grey shade, on top of
+        # the black background.  The grey shades range from near-black (very
+        # close to 0, almost invisible) to medium grey (0, 0, 0, near max).
+        # When the darkness surface is blitted, these grey rings appear as a
+        # smooth dimming zone between the bright interior and full darkness.
+        #
+        # Why grey instead of more COLORKEY?
+        # COLORKEY is binary — a pixel is either fully transparent (magenta)
+        # or fully opaque (any other colour).  To simulate partial brightness
+        # we use grey: grey over the black background at reduced overall alpha
+        # creates the visual impression of a dim penumbra.
+        #
+        # The loop runs GRADIENT_STEPS times.
+        # Each iteration i goes from 1..GRADIENT_STEPS:
+        #   • radius grows from LIGHT_RADIUS outward by (step_size * i)
+        #   • grey_value goes from near-black toward mid-grey as i increases
+        #     (outermost ring is darkest, matching the surrounding blackness)
+        #
+        # We draw from OUTERMOST to INNERMOST so each ring paints over the
+        # previous one — the innermost grey ring blends into the colorkey
+        # circle edge, producing the smooth transition.
+        step_size = LIGHT_RADIUS // GRADIENT_STEPS   # pixel width of each band
+
+        for i in range(GRADIENT_STEPS, 0, -1):
+            # Radius of this gradient ring — grows with step number.
+            ring_radius = LIGHT_RADIUS + (step_size * i)
+
+            # Grey value: i=GRADIENT_STEPS (outermost) → very dark grey (≈15)
+            #             i=1 (innermost)  → medium grey (≈90)
+            # Linear mapping: grey = 15 + (GRADIENT_STEPS - i) * step
+            # This ensures the ring touching the light circle is brightest
+            # (closest to "lit") and the outermost ring is nearly black.
+            grey = int(15 + (GRADIENT_STEPS - i) * (75 / GRADIENT_STEPS))
+            pygame.draw.circle(darkness_surface, (grey, grey, grey),
+                               light_pos, ring_radius)
+
+        # Re-draw the hard colorkey circle on top of the gradient rings.
+        # The gradient loop above may have partially overwritten the edge of
+        # the inner circle with grey pixels.  Re-stamping the colorkey circle
+        # guarantees the central light pool is always fully transparent.
+        pygame.draw.circle(darkness_surface, COLORKEY, light_pos, LIGHT_RADIUS)
+
+        # --- Step 4: Register the colorkey ---
+        # set_colorkey() tells pygame: "when blitting this surface, treat every
+        # pixel that exactly matches COLORKEY as if it were not there."
+        # This is evaluated per-pixel in C at blit time — not a per-pixel
+        # alpha channel, which is why it is compatible with set_alpha().
+        #
+        # pygame.RLEACCEL is a hint to cache a run-length-encoded version of
+        # the surface for faster repeated blitting.  The first blit after
+        # set_colorkey() pays a small encoding cost; subsequent blits are
+        # faster.  For a surface that changes every frame (because we refill
+        # and redraw the circle), the RLE cache is rebuilt each frame, so the
+        # hint is mild rather than transformative — but it never hurts.
+        darkness_surface.set_colorkey(COLORKEY, pygame.RLEACCEL)
+
+        # --- Step 5: Set global surface opacity ---
+        # set_alpha() scales the opacity of all DRAWN pixels uniformly.
+        #   alpha = 0   → entire surface invisible (daytime, no overlay)
+        #   alpha = 230 → surface nearly opaque (full night darkness)
+        #
+        # The colorkey pixels (the light circle) are not "drawn" as far as
+        # the blitter is concerned — they are skipped entirely.  So set_alpha()
+        # only affects the black and grey pixels, which is exactly what we want.
+        darkness_surface.set_alpha(int(game_clock.darkness_alpha))
+
+        # --- Step 6: Composite onto the screen ---
+        # Blit at (0,0) so the darkness surface perfectly overlays the screen.
+        # Pixels that match COLORKEY are skipped → game world shows through.
+        # Black pixels are drawn at darkness_alpha opacity → world is dimmed.
+        # Grey gradient pixels are drawn at darkness_alpha opacity → soft edge.
+        screen.blit(darkness_surface, (0, 0))
 
     # -----------------------------------------------------------------------
     # HUD — debug phase label
