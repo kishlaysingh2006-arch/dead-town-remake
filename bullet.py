@@ -187,6 +187,53 @@ If the bullet's Rect overlaps any obstacle Rect, the bullet dies instantly.
 No bounce, no penetration — this is correct for solid stone walls and
 wooden crates. Ricochet behaviour could be added later by reflecting the
 velocity vector across the obstacle's surface normal.
+
+=============================================================================
+CORE CONCEPT: Why we sync a pygame.Rect to a Vector2 every frame
+=============================================================================
+
+This codebase uses TWO parallel representations for every moving entity:
+
+    self.pos  — a pygame.math.Vector2 (floats)
+    self.rect — a pygame.Rect          (integers)
+
+They represent the SAME position, but serve different masters:
+
+  self.pos  is the PHYSICS truth.
+    It accumulates sub-pixel movement without rounding loss.
+    At 600 px/s and 60 FPS, each frame moves the bullet exactly 10.0 px.
+    At 144 FPS the same bullet moves 4.166... px per frame — a fraction
+    that cannot be stored in an integer without truncation error.
+    If we moved using only a Rect, those fractional pixels vanish each
+    frame and the bullet creeps slower than its stated speed.
+
+  self.rect is the COLLISION truth.
+    pygame's entire collision API (colliderect, collidelist, etc.) operates
+    on Rect objects. These are C structs with integer fields — fast,
+    cache-friendly, and callable from compiled C code without the overhead
+    of Python attribute lookups.
+    You CANNOT pass a Vector2 to collidelist(). The collision system speaks
+    only Rect.
+
+The sync step — self.rect.center = (round(pos.x), round(pos.y)) — is the
+bridge between the two worlds. It runs once per frame, immediately after
+pos is updated, so the Rect is ALWAYS a faithful integer snapshot of the
+float position before any collision query happens.
+
+    WRONG order (stale rect bug):
+        old_pos → old_rect → colliderect() → move pos → [rect still old!]
+        The collision query used last frame's position. A fast bullet can
+        tunnel through a thin wall between frames — it was on one side
+        when tested, on the other side when drawn. Classic tunneling bug.
+
+    CORRECT order (this implementation):
+        move pos → sync rect → colliderect() → draw from rect
+        The rect is always fresh when tested and drawn.
+
+Pygame's own Sprite class uses this exact pattern internally. Any engine
+that separates "simulation precision" (floats) from "collision queries"
+(integer rects) must perform this sync step. In larger engines it is
+sometimes called "writing the broad-phase transform."
 """
 
 import math
@@ -219,11 +266,22 @@ class Bullet:
     ----------
     pos : pygame.math.Vector2
         Current world position of the bullet centre (float precision).
+        This is the PHYSICS source of truth — all movement math is done
+        here to avoid rounding errors from integer truncation.
 
     vel : pygame.math.Vector2
         Velocity vector in pixels per second.
         Computed once at construction from the firing angle using cos/sin.
         Never changes after init — bullets travel in a straight line.
+
+    rect : pygame.Rect
+        Integer AABB hitbox centred on self.pos.
+        This is the COLLISION source of truth — all collision queries use
+        this Rect because pygame's collision API operates on integer Rects,
+        not float vectors.
+        Synced to self.pos every frame in update(), immediately after the
+        position changes. See the module docstring section "Why we sync a
+        pygame.Rect to a Vector2 every frame" for the full explanation.
 
     alive : bool
         True while the bullet is active. Set to False by update() when the
@@ -289,11 +347,65 @@ class Bullet:
         # Bullets start alive; update() will flip this when they exit.
         self.alive: bool = True
 
+        # --- Persistent hitbox Rect ---
+        # Size: BULLET_RADIUS*2 square (8×8 px), centred on the spawn position.
+        #
+        # WHY persistent instead of building a fresh Rect each collision call?
+        # The previous architecture built a temporary Rect inside
+        # check_collisions() on every call and discarded it immediately.
+        # That worked for wall collisions, but combat collision in main.py
+        # needs to call bullet.rect.colliderect(zombie.rect) directly —
+        # there is no hook to inject a freshly-built Rect from outside.
+        # Making self.rect a persistent attribute means any caller can access
+        # an always-current hitbox without needing to know the bullet's radius
+        # or how to centre a rect on a vector.
+        #
+        # The rect is kept current by _sync_rect(), called at the END of
+        # every update() call — see update() for the explanation of why sync
+        # must happen AFTER movement, not before.
+        size = BULLET_RADIUS * 2   # 8 px wide and tall
+        self.rect = pygame.Rect(0, 0, size, size)
+        self._sync_rect()   # centre on spawn position immediately
+
+    # -----------------------------------------------------------------------
+    def _sync_rect(self) -> None:
+        """
+        Snap self.rect's centre to the current self.pos (float → int).
+
+        This is the critical bridge between the float physics world and the
+        integer collision world. It must be called every time self.pos changes
+        so that self.rect is never stale when a collision query runs.
+
+        Why round() and not int()?
+        --------------------------
+        int() truncates toward zero — it always floors positive numbers.
+        A bullet at pos.x = 99.7 would produce rect.centerx = 99, placing
+        the hitbox a full 0.7 px to the left of where the bullet visually is.
+        Over many frames this biases all hitboxes leftward and upward.
+
+        round() maps to the nearest integer, so the error is at most ±0.5 px
+        and averages to zero over time. For a hitbox the player can see, this
+        is the correct choice.
+        """
+        self.rect.center = (round(self.pos.x), round(self.pos.y))
+
     # -----------------------------------------------------------------------
     def update(self, dt: float) -> None:
         """
-        Advance the bullet's position by vel * dt, then check whether it
-        has left the visible screen and mark it dead if so.
+        Advance the bullet's position by vel * dt, sync the hitbox rect,
+        then check whether it has left the visible screen.
+
+        The critical ordering inside this method is:
+
+            1. Move pos      (float arithmetic — sub-pixel precision)
+            2. Sync rect     (float → int snapshot for collision queries)
+            3. Bounds check  (uses the updated pos, marks dead if off-screen)
+
+        Step 2 MUST come after Step 1 and before any collision test.
+        If the rect were synced at the START of update() it would reflect
+        last frame's position — a fast bullet could cross a thin obstacle
+        between frames and the stale rect would miss the hit entirely
+        (the classic "tunneling" bug).
 
         Obstacle collision is handled separately in check_collisions() so
         that each responsibility lives in its own clearly named method.
@@ -304,83 +416,42 @@ class Bullet:
             Seconds since the last frame (delta time from the game loop).
         """
 
-        # Move the bullet along its pre-computed velocity vector.
+        # STEP 1 — Move the bullet along its pre-computed velocity vector.
         # vel is in pixels/second; multiplying by dt converts to pixels/frame.
         self.pos += self.vel * dt
 
-        # --- Out-of-bounds culling ---
+        # STEP 2 — Sync the integer rect to the new float position.
+        # This must happen here, immediately after the move, so every
+        # downstream system (check_collisions, combat in main.py, draw)
+        # sees an up-to-date hitbox for this frame.
+        self._sync_rect()
+
+        # STEP 3 — Out-of-bounds culling.
         # Use a BULLET_RADIUS margin so a bullet is removed only once it is
         # fully off-screen, not the instant its centre crosses the edge.
         # This prevents a visible "pop" for bullets grazing the screen edge.
         margin = BULLET_RADIUS
         if (self.pos.x < -margin or self.pos.x > self._screen_w + margin or
                 self.pos.y < -margin or self.pos.y > self._screen_h + margin):
-            # Deferred destruction: set the flag now, main.py removes later.
-            # See the module docstring for why we don't remove here directly.
             self.alive = False
 
     # -----------------------------------------------------------------------
     def check_collisions(self, obstacles: list) -> None:
         """
-        Test this bullet's bounding Rect against every obstacle Rect.
+        Test self.rect against every obstacle Rect in the list.
         If any overlap is found, mark the bullet dead.
 
-        Called by main.py once per frame, after update(), for every bullet
-        that is still alive.  Separating movement (update) from collision
-        testing (here) keeps each method focused on one concern.
-
-        --- Why a Rect for a circular bullet? ---
-        We build a small square pygame.Rect around the bullet's centre and
-        call Rect.collidelist() — a C-level function — rather than writing
-        Python circle-vs-rect math. The approximation error is at most
-        BULLET_RADIUS pixels (≈ 4 px), which is invisible at 600 px/s.
-
-        --- The collision Rect ---
-        pygame.Rect(left, top, width, height)
-        We want a square of side (BULLET_RADIUS * 2) centred on self.pos:
-            left = pos.x - BULLET_RADIUS
-            top  = pos.y - BULLET_RADIUS
-            w = h = BULLET_RADIUS * 2
-
-        This Rect is created fresh each call — it is only needed for the
-        duration of the test and is immediately discarded.  We never store
-        it as self.rect because bullets have no persistent collision body
-        (unlike the player, which keeps its Rect between frames for the
-        axis-separated movement system).
+        Now that self.rect is a persistent, always-synced attribute, this
+        method no longer needs to build a temporary Rect — it simply passes
+        self.rect directly to collidelist(). The sync already happened in
+        update(), so the rect is guaranteed fresh before this is called.
 
         Parameters
         ----------
         obstacles : list[pygame.Rect]
             All solid world Rects (world.all_rects from main.py).
-            Walls AND interior obstacles are included so bullets cannot
-            pass through the boundary walls either.
         """
-
-        # Build a temporary bounding Rect centred on the bullet position.
-        # int() is safe here — sub-pixel precision is not needed for a
-        # collision test that will immediately destroy the bullet anyway.
-        bullet_rect = pygame.Rect(
-            int(self.pos.x) - BULLET_RADIUS,   # left edge
-            int(self.pos.y) - BULLET_RADIUS,   # top edge
-            BULLET_RADIUS * 2,                  # width
-            BULLET_RADIUS * 2,                  # height
-        )
-
-        # collidelist() tests bullet_rect against every Rect in obstacles.
-        # It returns the INDEX of the first hit, or -1 for no collision.
-        # We only need to know WHETHER a hit occurred (not which obstacle),
-        # so we only check for != -1.
-        #
-        # This single C-level call is equivalent to:
-        #   for obs in obstacles:
-        #       if bullet_rect.colliderect(obs): ...
-        # but faster because the loop runs in compiled C, not Python.
-        if bullet_rect.collidelist(obstacles) != -1:
-            # The bullet has struck a solid surface — kill it.
-            # The list comprehension in main.py will remove it next frame.
-            #
-            # Future extension point: before setting alive=False, you could
-            # spawn a particle effect, play a sound, or decrease obstacle HP.
+        if self.rect.collidelist(obstacles) != -1:
             self.alive = False
 
     # -----------------------------------------------------------------------
