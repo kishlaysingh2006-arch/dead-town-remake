@@ -53,6 +53,12 @@ Step 7 additions
   - spawn_zombies() — random edge spawning, 5–10 zombies at startup
   - Combat collision: bullet.rect vs zombie.rect, backward-index pop() pattern
   - zombie.alive flag mirrors Bullet lifecycle for clean dual-list culling
+
+Step 8 additions
+----------------
+  - GameClock class (game_clock.py) — four-phase day/night state machine
+  - darkness_surface — full-screen overlay whose alpha tracks GameClock
+  - Debug HUD: current phase label rendered with pygame.font each frame
 """
 
 import sys
@@ -64,6 +70,7 @@ from player import Player, BARREL_LENGTH as PLAYER_BARREL_LENGTH
 from world  import World
 from bullet import Bullet         # projectile fired by the player
 from zombie import Zombie         # enemy entity with Seek AI
+from game_clock import GameClock  # day/night cycle state machine
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +132,43 @@ world = World(SCREEN_WIDTH, SCREEN_HEIGHT)
 
 # Spawn player at screen centre.
 player = Player(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2)
+
+# ---------------------------------------------------------------------------
+# Day / Night cycle
+# ---------------------------------------------------------------------------
+
+# The GameClock tracks the four-phase cycle (DAY → DUSK → NIGHT → DAWN)
+# and computes darkness_alpha (0–230) each frame.
+game_clock = GameClock()
+
+# The darkness overlay is a single Surface the same size as the screen.
+# Every frame we set its alpha to game_clock.darkness_alpha and blit it
+# on top of all game geometry.  The surface itself is pure black (0,0,0) —
+# only the alpha channel changes.
+#
+# Why a dedicated Surface instead of screen.fill((0,0,0,alpha))?
+# screen.fill() does not support per-pixel alpha on the main display surface.
+# A separate Surface created with pygame.SRCALPHA DOES support variable
+# transparency and can be blitted onto any target with set_alpha().
+#
+# pygame.SRCALPHA creates the surface with a built-in alpha channel, which
+# is required for set_alpha() to have any visible effect.
+darkness_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+darkness_surface.fill((0, 0, 0))   # solid black; alpha is controlled separately
+
+# ---------------------------------------------------------------------------
+# Debug / HUD font
+# ---------------------------------------------------------------------------
+# pygame.font.SysFont() loads a font from the operating system's font library
+# by name.  "consolas" is a monospace font available on Windows and macOS.
+# If it is not found, Pygame falls back to its built-in default font.
+# The second argument is the point size.
+#
+# We create the font ONCE here, outside the loop.  Fonts are expensive to
+# construct (they load and rasterise glyph data from disk), and creating a
+# new one every frame would add measurable overhead.  Storing it as a variable
+# and calling font.render() inside the loop is the correct pattern.
+hud_font = pygame.font.SysFont("consolas", 22)
 
 # ---------------------------------------------------------------------------
 # Bullet list
@@ -297,6 +341,16 @@ while running:
     #   4. Y-axis move → collision test → snap if hit
     #   5. Updates aim angle toward mouse
     player.update(dt, world.all_rects)
+
+    # --- Advance the day/night cycle ---
+    # game_clock.update() runs the state machine for this frame:
+    #   • Increments the DAY or NIGHT timer by dt.
+    #   • During DUSK/DAWN, moves darkness_alpha toward its target at a
+    #     constant rate (FADE_SPEED alpha-units per second).
+    #   • Transitions between phases when their exit conditions are met.
+    # After this call, game_clock.darkness_alpha and game_clock.phase are
+    # up-to-date for the render phase below.
+    game_clock.update(dt)
 
     # --- Update all zombies ---
     # Each zombie receives dt, the player's current position, and the full
@@ -476,6 +530,45 @@ while running:
     for zombie in zombies:
         zombie.draw(screen)
     player.draw(screen)
+
+    # -----------------------------------------------------------------------
+    # Darkness overlay — drawn AFTER all game geometry, BEFORE the HUD.
+    # -----------------------------------------------------------------------
+    # Layer order matters here:
+    #   Game world (walls, entities) → darkness overlay → HUD text
+    #
+    # If we drew the HUD before the overlay, the text would be darkened
+    # along with the world — at full night alpha=230 it would be nearly
+    # invisible.  Drawing it after ensures the debug text is always readable.
+    #
+    # set_alpha() sets the GLOBAL transparency of the entire surface.
+    # Range: 0 (fully transparent, invisible) to 255 (fully opaque).
+    # We convert to int because set_alpha() requires an integer.
+    #
+    # When darkness_alpha == 0  (DAY):   blit does nothing visible.
+    # When darkness_alpha == 230 (NIGHT): almost all light is blocked.
+    darkness_surface.set_alpha(int(game_clock.darkness_alpha))
+    screen.blit(darkness_surface, (0, 0))
+
+    # -----------------------------------------------------------------------
+    # HUD — debug phase label
+    # -----------------------------------------------------------------------
+    # font.render(text, antialias, color) rasterises a string into a new
+    # Surface.  It does NOT draw to the screen — it returns a Surface that
+    # we then blit at the desired position.
+    #
+    # antialias=True smooths diagonal edges of the glyphs.  For small fonts
+    # on a dark background this improves readability noticeably.
+    #
+    # We show the phase name and the darkness alpha so it's easy to verify
+    # the transition is working correctly during development.
+    phase_label = hud_font.render(
+        f"{game_clock.phase}  α={int(game_clock.darkness_alpha)}",
+        True,           # antialias
+        (220, 220, 100) # warm yellow — visible in both day and night
+    )
+    # Blit the label surface at the top-left corner with a small margin.
+    screen.blit(phase_label, (10, 10))
 
     # pygame uses double-buffering:
     # - The surface we've been drawing on is the "back buffer" (invisible).
